@@ -428,7 +428,7 @@ func EncodeTarget(target string) string {
 	return base64.URLEncoding.EncodeToString([]byte(target))
 }
 
-func CreateSecureCookie(name, value string) *http.Cookie {
+func CreateSecureCookie(name, value string, maxAge time.Duration) *http.Cookie {
 	return &http.Cookie{
 		Name:     name,
 		Value:    value,
@@ -436,6 +436,7 @@ func CreateSecureCookie(name, value string) *http.Cookie {
 		Secure:   true,                    // only send cookie over HTTPS
 		SameSite: http.SameSiteStrictMode, // protect from CSRF
 		Path:     "/",                     // cookie is valid for all paths
+		Expires:  time.Now().Add(maxAge),  // cookie expires after the specified duration
 	}
 }
 
@@ -467,7 +468,7 @@ func (s *Cache[S]) LoginHandlerFactory(loginTemp *template.Template, i18nFactory
 			if len(user) >= 4 && len(pass) >= 4 {
 				var id string
 				if id, err = s.CreateSessionToken(user, pass); err == nil {
-					http.SetCookie(w, CreateSecureCookie("id", id))
+					http.SetCookie(w, CreateSecureCookie("id", id, s.tokenLifeTime))
 					target := DecodeTarget(encodedTarget)
 					log.Println("redirect to", target)
 					http.Redirect(w, r, target, http.StatusFound)
@@ -545,7 +546,7 @@ func (s *Cache[S]) RegisterHandlerFactory(registerTemp *template.Template, i18nF
 			if len(user) >= 4 && len(pass) >= 4 {
 				var id string
 				if id, err = s.registerUser(user, pass, pass2); err == nil {
-					http.SetCookie(w, CreateSecureCookie("id", id))
+					http.SetCookie(w, CreateSecureCookie("id", id, s.tokenLifeTime))
 					target := DecodeTarget(encodedTarget)
 					log.Println("redirect to", target)
 					http.Redirect(w, r, target, http.StatusFound)
