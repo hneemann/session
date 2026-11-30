@@ -11,6 +11,13 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"weak"
+)
+
+const (
+	dataKey = "data"
+	userKey = "user"
+	idKey   = "id"
 )
 
 // Persist is the interface that needs to be implemented to persist the session data.
@@ -56,6 +63,7 @@ type sessionCacheEntry[D any] struct {
 	user       string
 	persist    Persist[D]
 	data       *D
+	weakData   weak.Pointer[D]
 }
 
 func (sce *sessionCacheEntry[S]) saveData() {
@@ -85,6 +93,12 @@ type Cache[D any] struct {
 // sm is the session manager
 // sessionLifeTime is the time a session is valid
 func NewSessionCache[S any](sm Manager[S], tokenLifeTime, dataLifeTime time.Duration) *Cache[S] {
+
+	if tokenLifeTime < dataLifeTime {
+		log.Println("token lifeTime is shorter than data lifeTime! Setting token lifeTime to data lifeTime")
+		tokenLifeTime = dataLifeTime
+	}
+
 	shutDown := make(chan struct{})
 	sc := Cache[S]{
 		sessions:      make(map[string]*sessionCacheEntry[S]),
@@ -95,16 +109,10 @@ func NewSessionCache[S any](sm Manager[S], tokenLifeTime, dataLifeTime time.Dura
 		loginUrl:      "/login",
 	}
 
-	checkIntervall := dataLifeTime
-	if tokenLifeTime < dataLifeTime {
-		log.Println("token lifeTime is shorter than data lifeTime!")
-		checkIntervall = tokenLifeTime
-	}
-
 	go func() {
 		for {
 			select {
-			case <-time.After(checkIntervall):
+			case <-time.After(dataLifeTime):
 				sc.checkSessions()
 			case <-shutDown:
 				return
@@ -159,12 +167,17 @@ func (s *Cache[S]) getSession(token string) *sessionCacheEntry[S] {
 			defer sce.mutex.Unlock()
 
 			if sce.data == nil {
-				data, err := sce.persist.Load()
-				if err != nil {
-					log.Println("could not reload session data", err)
-					return nil
+				sce.data = sce.weakData.Value()
+				if sce.data == nil {
+					data, err := sce.persist.Load()
+					if err != nil {
+						log.Println("could not reload session data", err)
+						return nil
+					}
+					sce.data = data
+				} else {
+					log.Println("restored weak session data")
 				}
-				sce.data = data
 			}
 
 			return sce
@@ -294,8 +307,9 @@ func (s *Cache[S]) checkSessions() {
 		if age > s.tokenLifeTime {
 			sce.saveData()
 			delete(s.sessions, token)
-		} else if age > s.dataLifeTime {
+		} else if age > s.dataLifeTime && sce.data != nil {
 			sce.saveData()
+			sce.weakData = weak.Make(sce.data)
 			sce.data = nil
 		}
 	}
@@ -332,14 +346,17 @@ func createRandomString() string {
 // CallHandlerWithData calls the parent handler with the data from the session.
 // The data is stored in the context with the key "data".
 // If no session is found, it returns false.
-func (s *Cache[D]) CallHandlerWithData(w http.ResponseWriter, r *http.Request, parent http.Handler) bool {
-	if c, err := r.Cookie("id"); err == nil {
+func (s *Cache[D]) CallHandlerWithData(w http.ResponseWriter, r *http.Request, parent http.Handler, renewCookie bool) bool {
+	if c, err := r.Cookie(idKey); err == nil {
 		id := c.Value
 		if se := s.getSession(id); se != nil {
+			if renewCookie {
+				s.SetSecureCookie(w, id)
+			}
 			se.mutex.Lock()
 			defer se.mutex.Unlock()
 			se.lastAccess = time.Now()
-			nc := context.WithValue(r.Context(), "data", se.data)
+			nc := context.WithValue(r.Context(), dataKey, se.data)
 			parent.ServeHTTP(w, r.WithContext(nc))
 			return true
 		} else {
@@ -350,7 +367,7 @@ func (s *Cache[D]) CallHandlerWithData(w http.ResponseWriter, r *http.Request, p
 }
 
 func GetData[D any](r *http.Request) *D {
-	if data, ok := r.Context().Value("data").(*D); ok {
+	if data, ok := r.Context().Value(dataKey).(*D); ok {
 		return data
 	}
 	return nil
@@ -364,7 +381,7 @@ func (s *Cache[S]) CheckSessionFunc(parent http.HandlerFunc) http.HandlerFunc {
 // CheckSession is a wrapper that redirects to /login if no valid session id is found
 func (s *Cache[S]) CheckSession(parent http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ok := s.CallHandlerWithData(w, r, parent); !ok {
+		if ok := s.CallHandlerWithData(w, r, parent, true); !ok {
 			http.Redirect(w, r, s.loginUrl+"?t="+EncodeTarget(r.URL.String()), http.StatusFound)
 		}
 	}
@@ -378,7 +395,7 @@ func (s *Cache[S]) CheckSessionRestFunc(parent http.HandlerFunc) http.HandlerFun
 // CheckSessionRest is a wrapper that returns a 403 Forbidden if no valid session id is found
 func (s *Cache[S]) CheckSessionRest(parent http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ok := s.CallHandlerWithData(w, r, parent); !ok {
+		if ok := s.CallHandlerWithData(w, r, parent, false); !ok {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		}
 	}
@@ -398,7 +415,7 @@ func (s *Cache[S]) BasicAuth(parent http.Handler) http.HandlerFunc {
 						se.mutex.Lock()
 						defer se.mutex.Unlock()
 						se.lastAccess = time.Now()
-						nc := context.WithValue(r.Context(), "data", se.data)
+						nc := context.WithValue(r.Context(), dataKey, se.data)
 						parent.ServeHTTP(w, r.WithContext(nc))
 						return
 					}
@@ -408,6 +425,21 @@ func (s *Cache[S]) BasicAuth(parent http.Handler) http.HandlerFunc {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	}
+}
+
+func (s *Cache[S]) SetSecureCookie(w http.ResponseWriter, id string) {
+	c := &http.Cookie{
+		Name:     idKey,
+		Value:    id,
+		HttpOnly: true,                    // XSS protection, no access from JavaScript
+		Secure:   true,                    // only send cookie over HTTPS
+		SameSite: http.SameSiteStrictMode, // protect from CSRF
+		Path:     "/",                     // cookie is valid for all paths
+	}
+	if s.tokenLifeTime > 0 {
+		c.Expires = time.Now().Add(s.tokenLifeTime)
+	}
+	http.SetCookie(w, c)
 }
 
 type LoginData struct {
@@ -426,18 +458,6 @@ func DecodeTarget(encodedTarget string) string {
 
 func EncodeTarget(target string) string {
 	return base64.URLEncoding.EncodeToString([]byte(target))
-}
-
-func CreateSecureCookie(name, value string, maxAge time.Duration) *http.Cookie {
-	return &http.Cookie{
-		Name:     name,
-		Value:    value,
-		HttpOnly: true,                    // XSS protection, no access from JavaScript
-		Secure:   true,                    // only send cookie over HTTPS
-		SameSite: http.SameSiteStrictMode, // protect from CSRF
-		Path:     "/",                     // cookie is valid for all paths
-		Expires:  time.Now().Add(maxAge),  // cookie expires after the specified duration
-	}
 }
 
 type I18nFactory func(*http.Request) any
@@ -468,7 +488,7 @@ func (s *Cache[S]) LoginHandlerFactory(loginTemp *template.Template, i18nFactory
 			if len(user) >= 4 && len(pass) >= 4 {
 				var id string
 				if id, err = s.CreateSessionToken(user, pass); err == nil {
-					http.SetCookie(w, CreateSecureCookie("id", id, s.tokenLifeTime))
+					s.SetSecureCookie(w, id)
 					target := DecodeTarget(encodedTarget)
 					log.Println("redirect to", target)
 					http.Redirect(w, r, target, http.StatusFound)
@@ -491,33 +511,18 @@ func (s *Cache[S]) LoginHandlerFactory(loginTemp *template.Template, i18nFactory
 }
 
 // LogoutHandler is a handler that does the logout.
-// The given template is used to render the logout confirmation page.
 // The cookie with the session id is deleted.
-func (s *Cache[S]) LogoutHandler(logoutTemp *template.Template) http.HandlerFunc {
-	if logoutTemp == nil {
-		panic("logout template is nil")
-	}
-	return s.LogoutHandlerFactory(logoutTemp, func(request *http.Request) any {
-		return nil
-	})
-}
-
-func (s *Cache[S]) LogoutHandlerFactory(logoutTemp *template.Template, i18nFactory I18nFactory) http.HandlerFunc {
+func (s *Cache[S]) LogoutHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie("id"); err == nil {
+		if c, err := r.Cookie(idKey); err == nil {
 			id := c.Value
 			if se := s.getSession(id); se != nil {
 				se.saveData()
 				delete(s.sessions, id)
 			}
-			http.SetCookie(w, &http.Cookie{Value: "", Name: "id", Expires: time.Now().Add(-time.Hour)})
+			http.SetCookie(w, &http.Cookie{Value: "", Name: idKey, Expires: time.Now().Add(-time.Hour)})
 		}
-		err := logoutTemp.Execute(w, LoginData{
-			Translator: i18nFactory(r),
-		})
-		if err != nil {
-			log.Println(err)
-		}
+		http.Redirect(w, r, s.loginUrl, http.StatusFound)
 	}
 }
 
@@ -546,7 +551,7 @@ func (s *Cache[S]) RegisterHandlerFactory(registerTemp *template.Template, i18nF
 			if len(user) >= 4 && len(pass) >= 4 {
 				var id string
 				if id, err = s.registerUser(user, pass, pass2); err == nil {
-					http.SetCookie(w, CreateSecureCookie("id", id, s.tokenLifeTime))
+					s.SetSecureCookie(w, id)
 					target := DecodeTarget(encodedTarget)
 					log.Println("redirect to", target)
 					http.Redirect(w, r, target, http.StatusFound)
@@ -569,13 +574,13 @@ func (s *Cache[S]) RegisterHandlerFactory(registerTemp *template.Template, i18nF
 
 func (s *Cache[D]) callHandlerWithUser(parent http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie("id"); err == nil {
+		if c, err := r.Cookie(idKey); err == nil {
 			id := c.Value
 			if se := s.getSession(id); se != nil {
 				se.mutex.Lock()
 				defer se.mutex.Unlock()
 				se.lastAccess = time.Now()
-				nc := context.WithValue(r.Context(), "user", se.user)
+				nc := context.WithValue(r.Context(), userKey, se.user)
 				parent.ServeHTTP(w, r.WithContext(nc))
 				return
 			} else {
@@ -600,7 +605,7 @@ func (s *Cache[S]) ChangePasswordHandler(changePasswordTemp *template.Template) 
 	}
 
 	return s.callHandlerWithUser(func(w http.ResponseWriter, r *http.Request) {
-		if user, ok := r.Context().Value("user").(string); ok {
+		if user, ok := r.Context().Value(userKey).(string); ok {
 			var err error
 			success := false
 			if r.Method == http.MethodPost {

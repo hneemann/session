@@ -84,7 +84,7 @@ func CreateOidcSession[D any](s *session.Cache[D]) CreateSession {
 			ident = ident[:len(ident)-1]
 		}
 		if id, err := s.CreateSessionToken(ident, ""); err == nil {
-			http.SetCookie(w, session.CreateSecureCookie("id", id))
+			s.SetSecureCookie(w, id)
 			return id, nil
 		} else {
 			return "", fmt.Errorf("error creating session: %w", err)
