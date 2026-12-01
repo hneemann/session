@@ -497,6 +497,16 @@ func (s *Cache[S]) LoginHandlerFactory(loginTemp *template.Template, i18nFactory
 			} else {
 				err = errors.New("wrong password")
 			}
+		} else {
+			// if user is already logged in, redirect directly to target
+			if c, err := r.Cookie(idKey); err == nil {
+				id := c.Value
+				if se := s.getSession(id); se != nil {
+					target := DecodeTarget(encodedTarget)
+					http.Redirect(w, r, target, http.StatusFound)
+					return
+				}
+			}
 		}
 
 		err = loginTemp.Execute(w, LoginData{
