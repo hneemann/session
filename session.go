@@ -60,6 +60,7 @@ type Manager[D any] interface {
 type sessionCacheEntry[D any] struct {
 	mutex      sync.Mutex
 	lastAccess time.Time
+	cookieSet  time.Time
 	user       string
 	persist    Persist[D]
 	data       *D
@@ -87,12 +88,18 @@ type Cache[D any] struct {
 	sm            Manager[D]
 	shutDown      chan struct{}
 	loginUrl      string
+	rememberMe    bool
 }
 
 // NewSessionCache creates a new session cache
 // sm is the session manager
 // sessionLifeTime is the time a session is valid
 func NewSessionCache[S any](sm Manager[S], tokenLifeTime, dataLifeTime time.Duration) *Cache[S] {
+
+	if dataLifeTime < 15*time.Minute {
+		log.Println("data lifeTime is shorter than 15 minutes! Setting data lifeTime to 15 minutes")
+		dataLifeTime = 15 * time.Minute
+	}
 
 	if tokenLifeTime < dataLifeTime {
 		log.Println("token lifeTime is shorter than data lifeTime! Setting token lifeTime to data lifeTime")
@@ -126,6 +133,14 @@ func NewSessionCache[S any](sm Manager[S], tokenLifeTime, dataLifeTime time.Dura
 // SetLoginUrl sets the url to redirect to if no session is found
 func (s *Cache[S]) SetLoginUrl(url string) *Cache[S] {
 	s.loginUrl = url
+	return s
+}
+
+// RememberMe sets the rememberMe option for the session cache.
+// If set, the session cookie will be valid for the whole token lifetime.
+// If not set, the session cookie will be valid until the browser is closed.
+func (s *Cache[S]) RememberMe() *Cache[S] {
+	s.rememberMe = true
 	return s
 }
 
@@ -235,9 +250,10 @@ func (s *Cache[S]) CreateSessionToken(user string, pass string) (string, error) 
 		return "", errors.New("wrong password")
 	}
 
+	now := time.Now()
 	for token, sce := range s.sessions {
 		if sce.user == user {
-			sce.lastAccess = time.Now()
+			sce.lastAccess = now
 			log.Println("gained access to an existing session")
 			return token, nil
 		}
@@ -254,7 +270,7 @@ func (s *Cache[S]) CreateSessionToken(user string, pass string) (string, error) 
 	}
 	token := createRandomString()
 
-	ses := &sessionCacheEntry[S]{lastAccess: time.Now(), data: data, user: user, persist: p}
+	ses := &sessionCacheEntry[S]{lastAccess: now, cookieSet: now, data: data, user: user, persist: p}
 	s.sessions[token] = ses
 
 	return token, nil
@@ -336,7 +352,7 @@ func (s *Cache[S]) Close() {
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 func createRandomString() string {
-	b := make([]byte, 20)
+	b := make([]byte, 30)
 	for i := range b {
 		b[i] = letterBytes[rand.Intn(len(letterBytes))]
 	}
@@ -346,16 +362,18 @@ func createRandomString() string {
 // CallHandlerWithData calls the parent handler with the data from the session.
 // The data is stored in the context with the key "data".
 // If no session is found, it returns false.
-func (s *Cache[D]) CallHandlerWithData(w http.ResponseWriter, r *http.Request, parent http.Handler, renewCookie bool) bool {
+func (s *Cache[D]) CallHandlerWithData(w http.ResponseWriter, r *http.Request, parent http.Handler) bool {
 	if c, err := r.Cookie(idKey); err == nil {
 		id := c.Value
 		if se := s.getSession(id); se != nil {
-			if renewCookie {
-				s.SetSecureCookie(w, id)
-			}
+			now := time.Now()
 			se.mutex.Lock()
 			defer se.mutex.Unlock()
-			se.lastAccess = time.Now()
+			if s.rememberMe && time.Since(se.cookieSet) > time.Hour {
+				s.SetSecureCookie(w, id)
+				se.cookieSet = now
+			}
+			se.lastAccess = now
 			nc := context.WithValue(r.Context(), dataKey, se.data)
 			parent.ServeHTTP(w, r.WithContext(nc))
 			return true
@@ -381,7 +399,7 @@ func (s *Cache[S]) CheckSessionFunc(parent http.HandlerFunc) http.HandlerFunc {
 // CheckSession is a wrapper that redirects to /login if no valid session id is found
 func (s *Cache[S]) CheckSession(parent http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ok := s.CallHandlerWithData(w, r, parent, true); !ok {
+		if ok := s.CallHandlerWithData(w, r, parent); !ok {
 			http.Redirect(w, r, s.loginUrl+"?t="+EncodeTarget(r.URL.String()), http.StatusFound)
 		}
 	}
@@ -395,7 +413,7 @@ func (s *Cache[S]) CheckSessionRestFunc(parent http.HandlerFunc) http.HandlerFun
 // CheckSessionRest is a wrapper that returns a 403 Forbidden if no valid session id is found
 func (s *Cache[S]) CheckSessionRest(parent http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ok := s.CallHandlerWithData(w, r, parent, false); !ok {
+		if ok := s.CallHandlerWithData(w, r, parent); !ok {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 		}
 	}
@@ -436,7 +454,7 @@ func (s *Cache[S]) SetSecureCookie(w http.ResponseWriter, id string) {
 		SameSite: http.SameSiteStrictMode, // protect from CSRF
 		Path:     "/",                     // cookie is valid for all paths
 	}
-	if s.tokenLifeTime > 0 {
+	if s.rememberMe {
 		c.Expires = time.Now().Add(s.tokenLifeTime)
 	}
 	http.SetCookie(w, c)
