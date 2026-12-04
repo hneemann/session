@@ -50,11 +50,11 @@ func (fm *FileManager[D]) CreateUser(user string, pass string) (*D, error) {
 	if err == nil {
 		bcryptPass, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("could not generate bcrypt hash for user %s: %w", user, err)
 		}
 		err = fileSys.WriteFile(userFS, "id", bcryptPass)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("could not write id file for user %s: %w", user, err)
 		}
 		var items D
 		return &items, nil
@@ -81,31 +81,31 @@ func (fm *FileManager[D]) CheckPassword(user string, pass string) bool {
 func (fm *FileManager[D]) ChangePassword(user string, oldPass, newPass string) error {
 	userFS, err := fm.fileSystemFactory.Create(user, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("could not create persistance for user %s: %w", user, err)
 	}
 	b, err := fileSys.ReadFile(userFS, "id")
 	if err != nil {
-		return err
+		return fmt.Errorf("could not read id file for user %s: %w", user, err)
 	}
 	err = bcrypt.CompareHashAndPassword(b, []byte(oldPass))
 	if err != nil {
-		return err
+		return fmt.Errorf("could not compare hash and password for user %s: %w", user, err)
 	}
 
 	bcryptPass, err := bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
 	if err != nil {
-		return err
+		return fmt.Errorf("could not generate bcrypt hash for user %s: %w", user, err)
 	}
 
 	if fm.crypt {
 		// re-encrypt key with new password
 		cf, err := fileSys.NewCryptFileSystem(userFS, oldPass)
 		if err != nil {
-			return err
+			return fmt.Errorf("could not create crypt file system for user %s: %w", user, err)
 		}
 		err = cf.ChangePassword(newPass)
 		if err != nil {
-			return err
+			return fmt.Errorf("could not change password for user %s: %w", user, err)
 		}
 	}
 
@@ -148,12 +148,12 @@ func (p *persist[D]) CreateRecoveryKey() (string, error) {
 func (fm *FileManager[D]) CreatePersist(user, pass string) (Persist[D], error) {
 	f, err := fm.fileSystemFactory.Create(user, false)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("could not create persistance for user %s: %w", user, err)
 	}
 	if fm.crypt {
 		f, err = fileSys.NewCryptFileSystem(f, pass)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("could not create crypt file system for user %s: %w", user, err)
 		}
 	}
 	return &persist[D]{user: user, fm: fm, fs: f}, nil

@@ -74,7 +74,7 @@ func (sce *sessionCacheEntry[S]) saveData() {
 	if sce.data != nil {
 		err := sce.persist.Save(sce.data)
 		if err != nil {
-			log.Println(err)
+			log.Println(fmt.Errorf("could not save data for user %s: %w", sce.user, err))
 		}
 	}
 }
@@ -222,12 +222,12 @@ func (s *Cache[S]) CreateDebugSession(user, pass, token string) error {
 
 	p, err := s.sm.CreatePersist(user, pass)
 	if err != nil {
-		return err
+		return fmt.Errorf("could not create persistance for debug user %s: %w", user, err)
 	}
 
 	data, err := p.Load()
 	if err != nil {
-		return err
+		return fmt.Errorf("could not load data for debug user %s: %w", user, err)
 	}
 
 	ses := &sessionCacheEntry[S]{lastAccess: time.Now(), data: data, user: user, persist: p}
